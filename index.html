@@ -41,7 +41,10 @@ canvas#view{position:absolute;inset:0;width:100%;height:100%;display:block}
 @keyframes breathe{50%{opacity:.3}}
 .bottom{position:absolute;left:0;right:0;bottom:0;padding:36px calc(var(--sr) + 20px) calc(var(--sb) + 26px) calc(var(--sl) + 20px);
   display:grid;grid-template-columns:1fr auto 1fr;align-items:center;background:linear-gradient(#0000,#000b)}
-.caption{justify-self:start;font-size:11px;line-height:1.45;color:var(--sub)}
+.left{justify-self:start;display:grid;gap:10px;justify-items:start}
+.left .ghost{justify-self:start}
+body.rev .ghost#modeBtn{background:var(--ink);color:#000;border-color:var(--ink)}
+.caption{font-size:11px;line-height:1.45;color:var(--sub)}
 .shutter{width:70px;height:70px;border-radius:50%;border:1.5px solid var(--ink);background:transparent;padding:5px;cursor:pointer}
 .shutter span{display:block;width:100%;height:100%;border-radius:50%;background:var(--ink);transition:transform .15s}
 .shutter:active span{transform:scale(.86)}
@@ -89,7 +92,7 @@ canvas#view{position:absolute;inset:0;width:100%;height:100%;display:block}
   <div class="corners"><i></i><i></i><i></i><i></i></div>
   <div class="top"><span class="word">KEHAI<sup>02</sup></span><span class="status" id="presence"><i></i><span id="hint">Searching</span></span></div>
   <div class="bottom">
-    <div class="caption">Presence,<br>not name.</div>
+    <div class="left"><button class="ghost" id="modeBtn" type="button" aria-pressed="false">Reverse</button><div class="caption" id="cap">Presence,<br>not name.</div></div>
     <button class="shutter" id="shutter" type="button" aria-label="Capture"><span></span></button>
     <button class="ghost" id="flip" type="button">Flip</button>
   </div>
@@ -101,7 +104,7 @@ canvas#view{position:absolute;inset:0;width:100%;height:100%;display:block}
       <div class="lens" aria-hidden="true"></div>
       <div class="copy">
         <h1>The closer you look,<br>the less you see.</h1>
-        <p>Point the camera anywhere. It finds a thing on its own and turns it to frosted glass, leaving only its presence. It looks for things, not people.</p>
+        <p>Point the camera anywhere. It finds a thing on its own and turns it to frosted glass, leaving only its presence. It looks for things, not people. Tap Reverse to see yourself as things might: a blur.</p>
         <span class="jp">見ようとするものほど、ぼやけていく。</span>
       </div>
     </div>
@@ -135,6 +138,8 @@ const BLUR = 30;                 // fixed, quiet amount of frost
 let seg = null, det = null, ready = null;
 let src = null, live = false, stream = null, facing = 'environment';
 let target = null;               // {x,y,box} in 0..1 of the frame
+let targets = [], segIdx = 0;    // every thing (or human) being blurred, each with its own mask
+let mode = 'things';             // 'things' | 'humans' (reverse: how things might perceive us)
 let haveMask = false, maskAlpha = 0, lastDet = 0, lastSeg = 0, busy = false;
 
 // ---------- models ----------
@@ -151,7 +156,7 @@ function loadModels(){
     const [sb, db] = await Promise.all([modelBytes('segmenter'), modelBytes('detector')]);
     const mk = async (C, o) => { try { if (location.search.includes('cpu')) throw 0; return await C.createFromOptions(files, o('GPU')); } catch(e){ return await C.createFromOptions(files, o('CPU')); } };
     seg = await mk(InteractiveSegmenterLegacy, d => ({ baseOptions:{ modelAssetBuffer:sb, delegate:d }, outputCategoryMask:false, outputConfidenceMasks:true }));
-    det = await ObjectDetector.createFromOptions(files, ({ baseOptions:{ modelAssetBuffer:db, delegate:'CPU' }, scoreThreshold:.3, maxResults:6, categoryDenylist:['person'] }));   // small model, CPU is steady on every phone
+    det = await ObjectDetector.createFromOptions(files, ({ baseOptions:{ modelAssetBuffer:db, delegate:'CPU' }, scoreThreshold:.3, maxResults:6 }));   // small model, CPU is steady on every phone
     window.__ready = true;
   })();
   return ready;
@@ -196,22 +201,32 @@ function iou(a, b){
   const i = Math.max(0, x2 - x1) * Math.max(0, y2 - y1); return i / (a.w * a.h + b.w * b.h - i || 1);
 }
 let miss = 0;
+const isHuman = d => (d.categories[0]?.categoryName || '') === 'person';
 function detect(){
-  const r = det.detect(sm);
-  const p = pick(r.detections || []);
-  if (p){ target = p; miss = 0; } else if (++miss > 4){ target = null; }
+  const list = (det.detect(sm).detections || []).filter(d => mode === 'humans' ? isHuman(d) : !isHuman(d));
+  let next;
+  if (mode === 'humans'){
+    next = list.map(d => { const b = d.boundingBox, box = { x:b.originX / sm.width, y:b.originY / sm.height, w:b.width / sm.width, h:b.height / sm.height };
+      return { x:box.x + box.w / 2, y:box.y + box.h * .4, box }; })          // aim at the chest, not between the legs
+      .sort((p, q) => q.box.w * q.box.h - p.box.w * p.box.h).slice(0, 3);
+  } else { const p = pick(list); next = p ? [p] : []; }
+  if (next.length){
+    for (const t of next){ const old = targets.find(o => iou(o.box, t.box) > .3); if (old && old.mc) t.mc = old.mc; }
+    targets = next; target = next[0]; miss = 0;
+  } else if (++miss > 4){ targets = []; target = null; }
 }
 function segment(){
-  if (!target) return;
-  seg.segment(sm, { keypoint:{ x:target.x, y:target.y } }, res => {
+  if (!targets.length) return;
+  const t = targets[segIdx++ % targets.length];
+  seg.segment(sm, { keypoint:{ x:t.x, y:t.y } }, res => {
     const m = res.confidenceMasks && res.confidenceMasks[0];
     if (!m) return;
     const w = m.width, h = m.height, f = m.getAsFloat32Array();
-    const px = Math.min(w - 1, Math.floor(target.x * w)), py = Math.min(h - 1, Math.floor(target.y * h));
+    const px = Math.min(w - 1, Math.floor(t.x * w)), py = Math.min(h - 1, Math.floor(t.y * h));
     const inv = f[py * w + px] < .5;
     // soft oval around the found thing, so the frost never spills far beyond it
-    const ecx = (target.box.x + target.box.w / 2) * w, ecy = (target.box.y + target.box.h / 2) * h;
-    const erx = Math.max(8, target.box.w * w * .62), ery = Math.max(8, target.box.h * h * .62);
+    const ecx = (t.box.x + t.box.w / 2) * w, ecy = (t.box.y + t.box.h / 2) * h;
+    const erx = Math.max(8, t.box.w * w * .62), ery = Math.max(8, t.box.h * h * .62);
     const id = new ImageData(w, h), d = id.data;
     for (let y = 0, i = 0; y < h; y++) for (let x = 0; x < w; x++, i++){
       let a = inv ? 1 - f[i] : f[i];
@@ -219,8 +234,9 @@ function segment(){
       if (q > 1) a *= Math.max(0, 1 - (q - 1) * 2.5);
       d[i*4] = d[i*4+1] = d[i*4+2] = 255; d[i*4+3] = a * 255;
     }
-    if (maskC.width !== w || maskC.height !== h){ maskC.width = w; maskC.height = h; }
-    mX.putImageData(id, 0, 0); haveMask = true;
+    if (!t.mc) t.mc = document.createElement('canvas');
+    if (t.mc.width !== w || t.mc.height !== h){ t.mc.width = w; t.mc.height = h; }
+    t.mc.getContext('2d').putImageData(id, 0, 0); haveMask = true;
   });
 }
 
@@ -238,7 +254,9 @@ function soften(dX, source, W, H, k){
 function render(){
   const W = view.width, H = view.height;
   ctx.drawImage(frame, 0, 0);
-  const want = target && haveMask ? 1 : 0;
+  const ms = targets.filter(t => t.mc);
+  if (ms.length){ maskC.width = ms[0].mc.width; maskC.height = ms[0].mc.height; for (const t of ms) mX.drawImage(t.mc, 0, 0); }
+  const want = ms.length ? 1 : 0;
   maskAlpha += (want - maskAlpha) * .08;                             // the frost settles in slowly
   if (maskAlpha < .01) { $('presence').classList.remove('on'); return; }
   $('presence').classList.toggle('on', want === 1);
@@ -264,10 +282,19 @@ function tick(){
       }catch(e){ console.error(e); }
       busy = false;
     }
-    hint(target ? 'Something is here' : 'Searching');
+    hint(statusText());
   }
   render();
   if (live) requestAnimationFrame(tick);
+}
+const statusText = () => mode === 'humans' ? (target ? 'You are only a presence' : 'Looking for humans') : (target ? 'Something is here' : 'Searching');
+function setMode(m){
+  mode = m; targets = []; target = null; haveMask = false; maskAlpha = 0; segIdx = 0; miss = 0; lastDet = 0;
+  document.body.classList.toggle('rev', m === 'humans');
+  $('modeBtn').textContent = m === 'humans' ? 'Back to things' : 'Reverse';
+  $('modeBtn').setAttribute('aria-pressed', m === 'humans');
+  $('cap').innerHTML = m === 'humans' ? 'Seen from the things,<br>you are a blur.' : 'Presence,<br>not name.';
+  if (src && !live && seg){ drawFrame(); detect(); for (let i = 0; i < Math.max(1, targets.length); i++) segment(); maskAlpha = .99; for (let i = 0; i < 3; i++) render(); hint(target ? statusText() : 'Nothing found'); }
 }
 const hint = t => { if ($('hint').textContent !== t) $('hint').textContent = t; };
 
@@ -299,11 +326,11 @@ async function usePhoto(file){
   const img = new Image(); img.src = URL.createObjectURL(file); await img.decode();
   try{ await loadModels(); }catch(e){ console.error(e); $('load').textContent = 'Could not load.'; return; }
   if (stream){ stream.getTracks().forEach(t => t.stop()); stream = null; }
-  src = img; live = false; target = null; haveMask = false; maskAlpha = 0;
+  src = img; live = false; target = null; targets = []; haveMask = false; maskAlpha = 0;
   $('intro').classList.add('out'); setTimeout(() => $('intro').hidden = true, 900);
-  size(); drawFrame(); detect(); segment(); maskAlpha = .99;
+  size(); drawFrame(); detect(); for (let i = 0; i < Math.max(1, targets.length); i++) segment(); maskAlpha = .99;
   for (let i = 0; i < 3; i++) render();
-  hint(target ? 'Something is here' : 'Nothing found');
+  hint(target ? statusText() : 'Nothing found');
   if (!target){ $('msg').hidden = false; $('msg').textContent = 'Nothing to blur was found in this photo.'; }
   $('flip').textContent = 'New photo'; $('flip').onclick = () => $('file').click();
 }
@@ -326,11 +353,16 @@ $('keep').addEventListener('click', async () => {
 });
 
 $('start').addEventListener('click', start);
+$('modeBtn').addEventListener('click', () => setMode(mode === 'humans' ? 'things' : 'humans'));
 $('flip').addEventListener('click', () => { if (live) flip(); });
 $('file').addEventListener('change', e => { const f = e.target.files && e.target.files[0]; if (f) usePhoto(f); e.target.value = ''; });
 addEventListener('resize', () => { if (src && !live){ size(); drawFrame(); render(); } });
+// in-app browsers (LINE, Instagram, Facebook, X) often block the camera: say so up front
+if (/\bLine\/|Instagram|FBAN|FBAV|Twitter|MicroMessenger/i.test(navigator.userAgent)){
+  $('load').textContent = 'This in-app browser may block the camera. Open this page in Chrome or Safari.';
+}
 loadModels().catch(() => {});                                       // warm up while the person reads
-window.__test = { prof:()=>{const T=f=>{const t=performance.now();f();return Math.round(performance.now()-t)};return {draw:T(drawFrame),det:T(detect),seg:T(segment),render:T(render)}}, usePhoto, get target(){ return target; }, raw:(o)=>{ const r=det.detect(o?src:sm); return [frame.width,frame.height,JSON.stringify(r.detections.map(d=>[d.categories[0].categoryName,d.categories[0].score.toFixed(2),d.boundingBox]))]; } };
+window.__test = { setMode, get targets(){ return targets.length; }, prof:()=>{const T=f=>{const t=performance.now();f();return Math.round(performance.now()-t)};return {draw:T(drawFrame),det:T(detect),seg:T(segment),render:T(render)}}, usePhoto, get target(){ return target; }, raw:(o)=>{ const r=det.detect(o?src:sm); return [frame.width,frame.height,JSON.stringify(r.detections.map(d=>[d.categories[0].categoryName,d.categories[0].score.toFixed(2),d.boundingBox]))]; } };
 }
 </script>
 </body>
